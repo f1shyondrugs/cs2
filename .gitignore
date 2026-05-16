@@ -1,0 +1,10 @@
+node_modules/
+dist/
+shared/*.js
+data/*.json
+data/tradeups.db
+data/tradeups.db-wal
+data/tradeups.db-shm
+.env
+.DS_Store
+*.log
