@@ -1,4 +1,4 @@
-const KEY = "cs2-combiner-filters-v2";
+const KEY = "cs2-combiner-filters-v3";
 const LEGACY_KEY = "cs2-combiner-filters";
 
 export interface CombinerFilterPrefs {
@@ -8,8 +8,7 @@ export interface CombinerFilterPrefs {
   maxSpend: string;
   minRoi: string;
   rarity: string;
-  /** When true, list only trade-ups saved to the watchlist. */
-  watchlistOnly: boolean;
+  listTab: "scanner" | "saved";
 }
 
 const DEFAULTS: CombinerFilterPrefs = {
@@ -19,7 +18,7 @@ const DEFAULTS: CombinerFilterPrefs = {
   maxSpend: "",
   minRoi: "",
   rarity: "",
-  watchlistOnly: false,
+  listTab: "scanner",
 };
 
 export function loadCombinerFilters(): CombinerFilterPrefs {

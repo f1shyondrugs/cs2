@@ -1,11 +1,15 @@
-import type { PriceQuote, PriceSourceId } from "../../../shared/pricing.js";
+import type { FloatPriceInfo, PriceQuote, PriceSourceId } from "../../../shared/pricing.js";
 import {
   PRICE_SOURCE_CATALOG,
   DEFAULT_ENABLED_SOURCES,
+  floatListingBounds,
   pickBestBuyPrice,
   pickBestSellPrice,
+  pickFloatListingBuyPrice,
+  pickFloatListingSellPrice,
   pickHighestPrice,
   pickLowestPrice,
+  type PriceLookupItem,
 } from "../../../shared/pricing.js";
 import {
   getPricesForHashes as getSteamPrices,
@@ -14,8 +18,14 @@ import {
   countUncachedHashes,
   getPriceConfig as getSteamPriceConfig,
 } from "../steam.js";
-import { ensureCsfloatPricesLoaded, getCsfloatPrice } from "./csfloat.js";
+import {
+  ensureCsfloatPricesLoaded,
+  getCsfloatPrice,
+  getCsfloatPriceForFloat,
+} from "./csfloat.js";
 import { fetchCs2shPrices, isCs2shConfigured } from "./cs2sh.js";
+import { dedupeLookupItems } from "./lookups.js";
+
 const VALID_SOURCES = new Set(PRICE_SOURCE_CATALOG.map((s) => s.id));
 const COMING_SOON_SOURCES = new Set<PriceSourceId>(["csmoney", "skinmonkey"]);
 
@@ -35,7 +45,12 @@ export function getPriceSourcesMeta() {
           s.id === "csfloat" ||
           ((s.id === "skinport" || s.id === "buff") && isCs2shConfigured()) ||
           false,
-    description: COMING_SOON_SOURCES.has(s.id) ? "Coming soon" : s.description,
+    description:
+      s.id === "csfloat"
+        ? "Lowest buy-now in your float range (listings API + key)"
+        : COMING_SOON_SOURCES.has(s.id)
+          ? "Coming soon"
+          : s.description,
   }));
 }
 
@@ -46,18 +61,49 @@ export function getPriceConfig() {
     cs2shConfigured: isCs2shConfigured(),
     sources: getPriceSourcesMeta(),
     usdEurRate: Number(process.env.USD_EUR_RATE) > 0 ? Number(process.env.USD_EUR_RATE) : 0.93,
+    floatListingTolerance:
+      Number(process.env.FLOAT_PRICE_TOLERANCE) > 0
+        ? Number(process.env.FLOAT_PRICE_TOLERANCE)
+        : 0.012,
   };
 }
 
 export { seedKnownPrices, countUncachedHashes, getCachedPrice };
 
-function buildQuote(hash: string, bySource: Partial<Record<PriceSourceId, number | null>>): PriceQuote {
+function buildQuote(
+  item: PriceLookupItem,
+  bySource: Partial<Record<PriceSourceId, number | null>>,
+  floatPrice?: FloatPriceInfo
+): PriceQuote {
+  const hasFloat = item.float != null;
+  const forSell = item.priceSide === "sell";
   const lowest = pickLowestPrice(bySource);
   const highest = pickHighestPrice(bySource);
-  const buy = pickBestBuyPrice(bySource);
-  const sell = pickBestSellPrice(bySource);
+  const buy = forSell
+    ? pickBestBuyPrice(bySource)
+    : hasFloat
+      ? pickFloatListingBuyPrice(bySource)
+      : pickBestBuyPrice(bySource);
+  /** Outcomes: best sell = highest price across all markets (incl. Steam wear-tier). */
+  const sell = forSell
+    ? pickBestSellPrice(bySource)
+    : hasFloat
+      ? pickFloatListingSellPrice(bySource)
+      : pickBestSellPrice(bySource);
+  const range =
+    item.minFloat != null && item.maxFloat != null
+      ? { min: item.minFloat, max: item.maxFloat }
+      : item.float != null &&
+          item.skinMin != null &&
+          item.skinMax != null
+        ? floatListingBounds(item.float, item.skinMin, item.skinMax)
+        : undefined;
+
   return {
-    marketHashName: hash,
+    marketHashName: item.marketHashName,
+    targetFloat: item.float,
+    floatRange: range,
+    floatPrice,
     bySource,
     lowestPrice: lowest.price,
     lowestSource: lowest.source,
@@ -73,8 +119,106 @@ function buildQuote(hash: string, bySource: Partial<Record<PriceSourceId, number
 }
 
 export interface QuoteFetchOptions {
-  /** Max new Steam Community Market lookups this call (cache hits don't count). */
   maxSteamFetches?: number;
+  /** Combiner: skip per-float CSFloat listing calls (bulk wear-tier only). */
+  csfloatFloatListings?: boolean;
+}
+
+export async function getQuotesForLookups(
+  items: PriceLookupItem[],
+  enabledSources?: string[],
+  options?: QuoteFetchOptions
+): Promise<Map<string, PriceQuote>> {
+  const sources = normalizeSources(enabledSources);
+  const unique = dedupeLookupItems(items);
+  const quotes = new Map<string, PriceQuote>();
+  const useFloatListings = options?.csfloatFloatListings !== false;
+
+  const floatItems = unique.filter(
+    (i) =>
+      i.float != null &&
+      i.minFloat != null &&
+      i.maxFloat != null &&
+      i.skinMin != null &&
+      i.skinMax != null
+  );
+  const hashOnly = unique.filter((i) => i.float == null);
+  const names = [...new Set(unique.map((i) => i.marketHashName))];
+
+  const byKey = new Map<string, Partial<Record<PriceSourceId, number | null>>>();
+  const floatInfoByKey = new Map<string, FloatPriceInfo>();
+  for (const item of unique) byKey.set(item.key, {});
+
+  const wantsSteam = sources.includes("steam");
+  const wantsCsfloat = sources.includes("csfloat");
+  const cs2shSources = sources.filter((s) => s === "skinport" || s === "buff");
+
+  const steamPromise = wantsSteam
+    ? getSteamPrices(names, { maxFetches: options?.maxSteamFetches })
+    : Promise.resolve(new Map<string, number>());
+
+  const csfloatBulkPromise = wantsCsfloat ? ensureCsfloatPricesLoaded() : Promise.resolve(new Map());
+
+  const [steamMap, cfBulk] = await Promise.all([steamPromise, csfloatBulkPromise]);
+
+  if (wantsSteam) {
+    for (const item of unique) {
+      byKey.get(item.key)!.steam = steamMap.get(item.marketHashName) ?? null;
+    }
+  }
+
+  if (wantsCsfloat) {
+    for (const item of hashOnly) {
+      byKey.get(item.key)!.csfloat = getCsfloatPrice(cfBulk, item.marketHashName);
+    }
+    await Promise.all(
+      floatItems.map((item) =>
+        withFloatCsfloat(item, cfBulk, useFloatListings, byKey, floatInfoByKey)
+      )
+    );
+  }
+
+  if (cs2shSources.length) {
+    const cs2sh = await fetchCs2shPrices(names, cs2shSources);
+    for (const item of unique) {
+      const partial = cs2sh.get(item.marketHashName);
+      if (partial) Object.assign(byKey.get(item.key)!, partial);
+    }
+  }
+
+  for (const item of unique) {
+    quotes.set(item.key, buildQuote(item, byKey.get(item.key)!, floatInfoByKey.get(item.key)));
+  }
+
+  return quotes;
+}
+
+async function withFloatCsfloat(
+  item: PriceLookupItem,
+  cfBulk: Map<string, number>,
+  useListings: boolean,
+  byKey: Map<string, Partial<Record<PriceSourceId, number | null>>>,
+  floatInfoByKey: Map<string, FloatPriceInfo>
+): Promise<void> {
+  try {
+    const result = await getCsfloatPriceForFloat(
+      cfBulk,
+      item.marketHashName,
+      item.float!,
+      item.minFloat!,
+      item.maxFloat!,
+      item.skinMin!,
+      item.skinMax!,
+      useListings,
+      item.priceSide === "sell" ? "sell" : "buy",
+      item.wearMin,
+      item.wearMax
+    );
+    byKey.get(item.key)!.csfloat = result.price;
+    if (result.floatPrice) floatInfoByKey.set(item.key, result.floatPrice);
+  } catch {
+    byKey.get(item.key)!.csfloat = getCsfloatPrice(cfBulk, item.marketHashName);
+  }
 }
 
 export async function getQuotesForHashes(
@@ -82,62 +226,13 @@ export async function getQuotesForHashes(
   enabledSources?: string[],
   options?: QuoteFetchOptions
 ): Promise<Map<string, PriceQuote>> {
-  const sources = normalizeSources(enabledSources);
-  const unique = [...new Set(hashes)];
-  const quotes = new Map<string, PriceQuote>();
-
-  const byHash: Map<string, Partial<Record<PriceSourceId, number | null>>> = new Map();
-  for (const h of unique) byHash.set(h, {});
-
-  const wantsSteam = sources.includes("steam");
-  const wantsCsfloat = sources.includes("csfloat");
-  const cs2shSources = sources.filter((s) => s === "skinport" || s === "buff");
-
-  const steamPromise = wantsSteam
-    ? getSteamPrices(unique, { maxFetches: options?.maxSteamFetches })
-    : Promise.resolve(new Map<string, number>());
-
-  const csfloatPromise = wantsCsfloat
-    ? ensureCsfloatPricesLoaded()
-        .then((cfMap) => {
-          for (const hash of unique) {
-            byHash.get(hash)!.csfloat = getCsfloatPrice(cfMap, hash);
-          }
-        })
-        .catch((err) => {
-          console.warn("CSFloat prices unavailable:", err);
-          for (const hash of unique) byHash.get(hash)!.csfloat = null;
-        })
-    : Promise.resolve();
-
-  const [steamMap] = await Promise.all([steamPromise, csfloatPromise]);
-
-  if (wantsSteam) {
-    for (const [hash, price] of steamMap) {
-      byHash.get(hash)!.steam = price;
-    }
-    for (const hash of unique) {
-      if (byHash.get(hash)!.steam === undefined) {
-        byHash.get(hash)!.steam = null;
-      }
-    }
-  }
-
-  if (cs2shSources.length) {
-    const cs2sh = await fetchCs2shPrices(unique, cs2shSources);
-    for (const [hash, partial] of cs2sh) {
-      Object.assign(byHash.get(hash)!, partial);
-    }
-  }
-
-  for (const hash of unique) {
-    quotes.set(hash, buildQuote(hash, byHash.get(hash)!));
-  }
-
-  return quotes;
+  const items = [...new Set(hashes)].map((marketHashName) => ({
+    key: marketHashName,
+    marketHashName,
+  }));
+  return getQuotesForLookups(items, enabledSources, options);
 }
 
-/** Legacy: flat EUR map using best price from default sources */
 export async function getBestPricesForHashes(
   hashes: string[],
   enabledSources?: string[]

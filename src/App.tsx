@@ -5,15 +5,20 @@ import { getDisplayRarity, getRarityStyle } from "../shared/rarities";
 import {
   searchSkins,
   calculateTradeUp,
+  saveTradeUp,
   fetchPricesBatch,
   fetchOutcomeHashes,
   fetchPriceConfig,
   fetchCombinerStatus,
   syncCombinerSources,
+  outcomeToPriceBatchItem,
+  slotToPriceBatchItem,
+  type PriceBatchItem,
   RARITIES,
 } from "./api";
 import { formatPrice } from "../shared/currency";
 import type { PriceQuote, PriceSourceId } from "../shared/pricing";
+import { priceLookupKey } from "../shared/pricing";
 import type { SlotState } from "./types/slot";
 import { SlotEditor } from "./components/SlotEditor";
 import { PriceSettings, usePriceSourcesState, type PriceSourceMeta } from "./components/PriceSettings";
@@ -33,7 +38,8 @@ import {
 } from "./utils/contract";
 import { sourceLabel } from "./utils/priceSettings";
 import { getPrimaryMarketUrl } from "./utils/marketLinks";
-import { TradeupCombiner } from "./components/TradeupCombiner";
+import { TradeupCombiner, type CombinerListTab } from "./components/TradeupCombiner";
+import { loadCombinerFilters, saveCombinerFilters } from "./utils/combinerSettings";
 import { CalculatorResultsSkeleton, CalculatorSlotsSkeleton } from "./components/Skeleton";
 
 const DEFAULT_SLOTS = createEmptySlots(10);
@@ -48,14 +54,19 @@ export default function App() {
   const [searchResults, setSearchResults] = useState<Skin[]>([]);
   const [result, setResult] = useState<TradeUpResult | null>(null);
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sourcesMeta, setSourcesMeta] = useState<PriceSourceMeta[]>([]);
   const [enabledSources, savedSources, setSavedSources] = usePriceSourcesState(sourcesMeta);
-  const [quotesByHash, setQuotesByHash] = useState<Record<string, PriceQuote>>({});
+  const [quotesByKey, setQuotesByKey] = useState<Record<string, PriceQuote>>({});
   const [pricesLoading, setPricesLoading] = useState(false);
-  const [outcomePrefetchHashes, setOutcomePrefetchHashes] = useState<string[]>([]);
+  const [outcomePrefetchItems, setOutcomePrefetchItems] = useState<PriceBatchItem[]>([]);
   const [loadingHint, setLoadingHint] = useState("");
   const [view, setView] = useState<AppView>("calculator");
+  const [combinerListTab, setCombinerListTab] = useState<CombinerListTab>(
+    () => loadCombinerFilters().listTab
+  );
   const [contractLoading, setContractLoading] = useState(false);
   const [combinerStatus, setCombinerStatus] = useState({
     running: false,
@@ -104,32 +115,32 @@ export default function App() {
   }, [query, rarityFilter]);
 
   const slotHashMap = useMemo(() => {
-    const byIndex: { index: number; hash: string }[] = [];
+    const byIndex: { index: number; hash: string; priceKey: string }[] = [];
     slots.forEach((s, i) => {
       if (!s.skin) return;
-      byIndex.push({
-        index: i,
-        hash: buildMarketHashName(s.skin.name, s.wear, s.stattrak ?? false),
-      });
+      const hash = buildMarketHashName(s.skin.name, s.wear, s.stattrak ?? false);
+      byIndex.push({ index: i, hash, priceKey: priceLookupKey(hash, s.float) });
     });
     return byIndex;
   }, [slots]);
 
-  const uniquePriceKey = useMemo(
-    () =>
-      [...new Set(slotHashMap.map((p) => p.hash))]
-        .sort()
-        .join("\0"),
-    [slotHashMap]
-  );
+  const slotPriceItems = useMemo(() => {
+    const items: PriceBatchItem[] = [];
+    slots.forEach((s) => {
+      if (!s.skin) return;
+      items.push(slotToPriceBatchItem(s.skin, s.wear, s.float, s.stattrak ?? false));
+    });
+    return items;
+  }, [slots]);
 
   const slotPrices = useMemo(() => {
     const next: Record<number, number | null> = {};
-    slotHashMap.forEach(({ index, hash }) => {
-      next[index] = quotesByHash[hash]?.lowestPrice ?? null;
+    slotHashMap.forEach(({ index, priceKey }) => {
+      next[index] =
+        quotesByKey[priceKey]?.buyPrice ?? quotesByKey[priceKey]?.lowestPrice ?? null;
     });
     return next;
-  }, [slotHashMap, quotesByHash]);
+  }, [slotHashMap, quotesByKey]);
 
   const filledCount = slots.filter((s) => s.skinId).length;
   const contractRarityId = getContractRarityId(slots);
@@ -154,7 +165,7 @@ export default function App() {
 
   useEffect(() => {
     if (!contractReady) {
-      setOutcomePrefetchHashes([]);
+      setOutcomePrefetchItems([]);
       return;
     }
     let cancelled = false;
@@ -166,10 +177,10 @@ export default function App() {
           float: s.float,
           stattrak: s.stattrak,
         }));
-        const { hashes } = await fetchOutcomeHashes(inputs);
-        if (!cancelled) setOutcomePrefetchHashes(hashes);
+        const { items } = await fetchOutcomeHashes(inputs);
+        if (!cancelled) setOutcomePrefetchItems(items);
       } catch {
-        if (!cancelled) setOutcomePrefetchHashes([]);
+        if (!cancelled) setOutcomePrefetchItems([]);
       }
     }, 150);
     return () => {
@@ -178,32 +189,67 @@ export default function App() {
     };
   }, [contractReady, contractFingerprint, slots]);
 
-  const allPriceHashesKey = useMemo(() => {
-    const set = new Set<string>();
-    if (uniquePriceKey) {
-      for (const h of uniquePriceKey.split("\0")) set.add(h);
-    }
-    for (const h of outcomePrefetchHashes) set.add(h);
-    return [...set].sort().join("\0");
-  }, [uniquePriceKey, outcomePrefetchHashes]);
+  const allPriceItemsKey = useMemo(() => {
+    const byKey = new Map<string, PriceBatchItem>();
+    for (const item of slotPriceItems) byKey.set(item.key, item);
+    for (const item of outcomePrefetchItems) byKey.set(item.key, item);
+    return [...byKey.values()]
+      .map((i) => i.key)
+      .sort()
+      .join("\0");
+  }, [slotPriceItems, outcomePrefetchItems]);
+
+  const allPriceItems = useMemo(() => {
+    const byKey = new Map<string, PriceBatchItem>();
+    for (const item of slotPriceItems) byKey.set(item.key, item);
+    for (const item of outcomePrefetchItems) byKey.set(item.key, item);
+    return [...byKey.values()];
+  }, [slotPriceItems, outcomePrefetchItems]);
 
   useEffect(() => {
-    if (!allPriceHashesKey) {
-      setQuotesByHash({});
+    if (!allPriceItems.length) {
+      setQuotesByKey({});
       return;
     }
     const t = setTimeout(async () => {
       setPricesLoading(true);
       try {
-        const hashes = allPriceHashesKey.split("\0");
-        const { quotes } = await fetchPricesBatch(hashes, enabledSources);
-        setQuotesByHash((prev) => ({ ...prev, ...quotes }));
+        const { quotes } = await fetchPricesBatch(allPriceItems, enabledSources);
+        if (Object.keys(quotes).length) {
+          setQuotesByKey((prev) => ({ ...prev, ...quotes }));
+        }
+      } catch {
+        /* batch failed — calculate may still fetch on submit */
       } finally {
         setPricesLoading(false);
       }
     }, 150);
     return () => clearTimeout(t);
-  }, [allPriceHashesKey, enabledSourcesKey]);
+  }, [allPriceItemsKey, enabledSourcesKey]);
+
+  useEffect(() => {
+    if (!result?.outcomes.length) return;
+    const missing = result.outcomes
+      .map((o) => outcomeToPriceBatchItem(o))
+      .filter((item) => {
+        const q = quotesByKey[item.key];
+        return q?.sellPrice == null && q?.buyPrice == null;
+      });
+    if (!missing.length) return;
+
+    let cancelled = false;
+    void fetchPricesBatch(missing.slice(0, 60), enabledSources)
+      .then(({ quotes }) => {
+        if (!cancelled && Object.keys(quotes).length) {
+          setQuotesByKey((prev) => ({ ...prev, ...quotes }));
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [result, enabledSourcesKey]);
 
   const visibleSearchResults = useMemo(
     () =>
@@ -214,8 +260,8 @@ export default function App() {
   );
   const inputTotal = useMemo(
     () =>
-      slotHashMap.reduce((sum, { hash }) => sum + (quotesByHash[hash]?.lowestPrice ?? 0), 0),
-    [slotHashMap, quotesByHash]
+      slotHashMap.reduce((sum, { priceKey }) => sum + (quotesByKey[priceKey]?.buyPrice ?? 0), 0),
+    [slotHashMap, quotesByKey]
   );
 
   const current = slots[selectedSlot];
@@ -313,6 +359,7 @@ export default function App() {
       );
       return;
     }
+    setSaveMessage(null);
     setLoading(true);
     try {
       const inputs: TradeUpInput[] = slots.map((s) => ({
@@ -321,10 +368,10 @@ export default function App() {
         float: s.float,
         stattrak: s.stattrak,
       }));
-      const { hashes: outcomeHashes } = await fetchOutcomeHashes(inputs);
-      const missingOutcomes = outcomeHashes.filter(
-        (h) =>
-          quotesByHash[h]?.buyPrice == null && quotesByHash[h]?.sellPrice == null
+      const { items: outcomeItems } = await fetchOutcomeHashes(inputs);
+      const missingOutcomes = outcomeItems.filter(
+        (item) =>
+          quotesByKey[item.key]?.buyPrice == null && quotesByKey[item.key]?.sellPrice == null
       ).length;
       const sourceNames = enabledSources.map(sourceLabel).join(", ");
       setLoadingHint(
@@ -332,9 +379,9 @@ export default function App() {
           ? `Fetching ${missingOutcomes} outcome price(s) from ${sourceNames}…`
           : "Calculating…"
       );
-      const res = await calculateTradeUp(inputs, quotesByHash, enabledSources);
-      if (res.quotes) {
-        setQuotesByHash((prev) => ({ ...prev, ...res.quotes }));
+      const res = await calculateTradeUp(inputs, quotesByKey, enabledSources);
+      if (res.quotes && Object.keys(res.quotes).length) {
+        setQuotesByKey((prev) => ({ ...prev, ...res.quotes! }));
       }
       setResult(res);
     } catch (e) {
@@ -347,6 +394,32 @@ export default function App() {
     } finally {
       setLoading(false);
       setLoadingHint("");
+    }
+  };
+
+  const handleSave = async () => {
+    if (!result || filledCount < contractSize) return;
+    setSaving(true);
+    setSaveMessage(null);
+    setError(null);
+    try {
+      const inputs: TradeUpInput[] = slots.map((s) => ({
+        skinId: s.skinId,
+        wear: s.wear,
+        float: s.float,
+        stattrak: s.stattrak,
+      }));
+      const { id } = await saveTradeUp(result, inputs);
+      setCombinerListTab("saved");
+      saveCombinerFilters({ ...loadCombinerFilters(), listTab: "saved" });
+      setView("combiner");
+      setSaveMessage(`Saved (id ${id}). See Combiner → Saved.`);
+      const status = await fetchCombinerStatus();
+      setCombinerStatus(status);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to save");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -400,6 +473,8 @@ export default function App() {
       {view === "combiner" ? (
         <TradeupCombiner
           combinerStatus={combinerStatus}
+          listTab={combinerListTab}
+          onListTabChange={setCombinerListTab}
           onLoad={handleLoadFromFinder}
           onLoadStart={handleLoadStart}
         />
@@ -528,9 +603,9 @@ export default function App() {
                       {slotPrices[i] != null && (
                         <span className="slot-price">
                           {(() => {
-                            const hash =
-                              slotHashMap.find((p) => p.index === i)?.hash ?? "";
-                            const q = quotesByHash[hash];
+                            const slotRef = slotHashMap.find((p) => p.index === i);
+                            const hash = slotRef?.hash ?? "";
+                            const q = slotRef ? quotesByKey[slotRef.priceKey] : undefined;
                             return (
                               <PriceWithSource
                                 price={slotPrices[i]}
@@ -540,6 +615,7 @@ export default function App() {
                                 enabledSources={enabledSources}
                                 pickMode="lowest"
                                 iconSize={14}
+                                floatPrice={q?.floatPrice}
                               />
                             );
                           })()}
@@ -590,11 +666,14 @@ export default function App() {
             }
             priceQuote={
               current.skin
-                ? quotesByHash[
-                    buildMarketHashName(
-                      current.skin.name,
-                      current.wear,
-                      current.stattrak ?? false
+                ? quotesByKey[
+                    priceLookupKey(
+                      buildMarketHashName(
+                        current.skin.name,
+                        current.wear,
+                        current.stattrak ?? false
+                      ),
+                      current.float
                     )
                   ]
                 : undefined
@@ -640,6 +719,18 @@ export default function App() {
 
           {result && !loading && !contractLoading && (
             <>
+              <div className="results-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void handleSave()}
+                  disabled={saving}
+                >
+                  {saving ? "Saving…" : "Save to list"}
+                </button>
+                {saveMessage && <p className="save-hint">{saveMessage}</p>}
+              </div>
+
               <div className="stats-row stats-row-5">
                 <div className="stat-card">
                   <div className="label">Cost</div>
@@ -733,6 +824,8 @@ export default function App() {
                 {result.outcomes.map((o) => {
                   const dr = getDisplayRarity(o.rarity, o.name);
                   const rs = getRarityStyle(dr.id);
+                  const outcomeQuote =
+                    quotesByKey[priceLookupKey(o.marketHashName, o.predictedFloat)];
                   return (
                     <div
                       key={`${o.skinId}-${o.collectionId}`}
@@ -748,7 +841,7 @@ export default function App() {
                           {(() => {
                             const marketUrl = getPrimaryMarketUrl(
                               o.marketHashName,
-                              (quotesByHash[o.marketHashName]?.sellSource ??
+                              (outcomeQuote?.sellSource ??
                                 o.priceSource) as PriceSourceId | null,
                               enabledSources
                             );
@@ -776,16 +869,16 @@ export default function App() {
                       <span className="prob-badge">{(o.probability * 100).toFixed(1)}%</span>
                       <span className={`price-badge ${o.profitable ? "profitable" : ""}`}>
                         <PriceWithSource
-                          price={quotesByHash[o.marketHashName]?.sellPrice ?? o.price}
+                          price={o.price ?? outcomeQuote?.sellPrice}
                           marketHashName={o.marketHashName}
                           source={
-                            (quotesByHash[o.marketHashName]?.sellSource ??
-                              o.priceSource) as PriceSourceId | null
+                            (o.priceSource ?? outcomeQuote?.sellSource) as PriceSourceId | null
                           }
-                          bySource={quotesByHash[o.marketHashName]?.bySource}
+                          bySource={outcomeQuote?.bySource}
                           enabledSources={enabledSources}
                           pickMode="highest"
                           iconSize={16}
+                          floatPrice={outcomeQuote?.floatPrice}
                         />
                         {o.profitable && <span className="profit-tag">+</span>}
                       </span>

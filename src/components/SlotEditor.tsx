@@ -102,6 +102,7 @@ export function SlotEditor({
               enabledSources={enabledSources}
               pickMode="lowest"
               iconSize={18}
+              floatPrice={priceQuote?.floatPrice}
             />
           )}
         </div>

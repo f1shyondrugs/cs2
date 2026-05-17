@@ -29,9 +29,11 @@ import {
   getCollectionsById,
   getGoldPoolsByCollectionId,
 } from "./data.js";
-import { getQuotesForHashes, normalizeSources } from "./pricing/index.js";
-import { upsertTradeup, countTradeups, type TradeupRow } from "../db.js";
-import { DEFAULT_ENABLED_SOURCES } from "../../shared/pricing.js";
+import { getQuotesForLookups, normalizeSources } from "./pricing/index.js";
+import { buildTradeUpLookupItems } from "./pricing/lookups.js";
+import { countScannerTradeups, type TradeupRow } from "../db.js";
+import { saveTradeUpResult } from "./save-tradeup.js";
+import { DEFAULT_ENABLED_SOURCES, priceLookupKey } from "../../shared/pricing.js";
 
 let loopRunning = false;
 let workerOptions: CombineOptions = {
@@ -63,54 +65,39 @@ export function setCombinerPriceSources(sources: string[]) {
   }
 }
 
-function draftOutcomeHashes(inputs: TradeUpInput[]): string[] {
-  const draft = calculateTradeUp(
-    inputs,
-    getSkinsById(),
-    getCollectionsById(),
-    new Map(),
-    getGoldPoolsByCollectionId()
-  );
-  return draft.outcomes.map((o) => o.marketHashName);
-}
-
-function inputMarketHashes(inputs: TradeUpInput[]): string[] {
-  const skinsById = getSkinsById();
-  const hashes: string[] = [];
-  for (const inp of inputs) {
-    const s = skinsById.get(inp.skinId);
-    if (!s) return [];
-    hashes.push(buildMarketHashName(s.name, inp.wear, inp.stattrak ?? false));
-  }
-  return hashes;
-}
-
 async function priceAndCalculate(
   inputs: TradeUpInput[],
   sources?: string[]
 ): Promise<TradeUpResult | null> {
   if (!inputs.length) return null;
-  const inputHashes = inputMarketHashes(inputs);
-  if (inputHashes.length !== inputs.length) return null;
-  const outcomeHashes = draftOutcomeHashes(inputs);
-  const allHashes = [...new Set([...inputHashes, ...outcomeHashes])];
+  const skinsById = getSkinsById();
+  const collectionsById = getCollectionsById();
+  const goldPools = getGoldPoolsByCollectionId();
+
+  let draft: TradeUpResult;
+  try {
+    draft = calculateTradeUp(inputs, skinsById, collectionsById, new Map(), goldPools);
+  } catch {
+    return null;
+  }
+
+  const lookupItems = buildTradeUpLookupItems(inputs, skinsById, draft);
+  if (!lookupItems.length) return null;
 
   const normalized = normalizeSources(sources);
-  // Steam is rate-limited (~190/5min); use CSFloat for background scans when available.
   const useFastPricing = normalized.includes("csfloat");
   lastProgress.pricingMode = useFastPricing ? "csfloat" : normalized.join("+");
-  const quotes = await getQuotesForHashes(allHashes, normalized, {
+  const quotes = await getQuotesForLookups(lookupItems, normalized, {
     maxSteamFetches: useFastPricing ? 0 : 12,
+    csfloatFloatListings: false,
   });
   const prices = new Map<string, number>();
 
-  for (const h of inputHashes) {
-    const p = quotes.get(h)?.buyPrice;
-    if (p != null) prices.set(h, p);
-  }
-  for (const h of outcomeHashes) {
-    const p = quotes.get(h)?.sellPrice;
-    if (p != null) prices.set(h, p);
+  for (const item of lookupItems) {
+    const q = quotes.get(item.key);
+    if (!q) continue;
+    const price = item.priceSide === "sell" ? q.sellPrice : q.buyPrice;
+    if (price != null) prices.set(item.key, price);
   }
 
   if (prices.size === 0) return null;
@@ -118,18 +105,18 @@ async function priceAndCalculate(
   try {
     const result = calculateTradeUp(
       inputs,
-      getSkinsById(),
-      getCollectionsById(),
+      skinsById,
+      collectionsById,
       prices,
-      getGoldPoolsByCollectionId()
+      goldPools
     );
     for (const inp of result.inputs) {
-      const q = quotes.get(inp.marketHashName);
+      const q = quotes.get(priceLookupKey(inp.marketHashName, inp.float));
       inp.price = q?.buyPrice ?? inp.price;
       inp.priceSource = q?.buySource ?? null;
     }
     for (const out of result.outcomes) {
-      const q = quotes.get(out.marketHashName);
+      const q = quotes.get(priceLookupKey(out.marketHashName, out.predictedFloat));
       out.price = q?.sellPrice ?? out.price;
       out.priceSource = q?.sellSource ?? null;
     }
@@ -138,40 +125,6 @@ async function priceAndCalculate(
   } catch {
     return null;
   }
-}
-
-function saveResult(
-  result: TradeUpResult,
-  meta: {
-    fingerprint: string;
-    skinName: string;
-    collectionName: string;
-    wear: string;
-    float: number;
-    stattrak: boolean;
-  }
-): void {
-  if (!hasCompleteTradeUpPricing(result)) return;
-  const row: Omit<TradeupRow, "id" | "scanned_at"> = {
-    job_id: null,
-    fingerprint: meta.fingerprint,
-    contract_type: result.contractType,
-    input_rarity: result.inputRarity,
-    output_rarity: result.outputRarity,
-    skin_name: meta.skinName,
-    collection_name: meta.collectionName,
-    stattrak: meta.stattrak ? 1 : 0,
-    input_wear: meta.wear,
-    input_float: meta.float,
-    avg_normalized: result.averageNormalizedFloat,
-    input_cost: result.inputCost,
-    expected_value: result.expectedValue,
-    profit: result.profit,
-    roi: result.roi,
-    profit_chance: result.profitChance,
-    result_json: JSON.stringify(result),
-  };
-  upsertTradeup(row);
 }
 
 function metaFromResult(
@@ -211,7 +164,7 @@ async function saveMixedParts(
     float,
     stattrak
   );
-  saveResult(result, metaFromResult(result, fp, wear, float, stattrak));
+  saveTradeUpResult(result, metaFromResult(result, fp, wear, float, stattrak));
 }
 
 const CYCLE_PAUSE_MS = Number(process.env.COMBINER_CYCLE_PAUSE_MS) || 30_000;
@@ -221,7 +174,7 @@ async function runOneCycle(): Promise<void> {
   const mixedTasks = countMixedContractTasks(skins);
   lastProgress.total = skins.length + mixedTasks;
   lastProgress.done = 0;
-  lastProgress.stored = countTradeups();
+  lastProgress.stored = countScannerTradeups();
 
   const { ensureCsfloatPricesLoaded } = await import("./pricing/csfloat.js");
   await ensureCsfloatPricesLoaded().catch(() => {});
@@ -243,8 +196,8 @@ async function runOneCycle(): Promise<void> {
       const result = await priceAndCalculate(inputs, workerOptions.priceSources);
       if (result) {
         const fp = contractFingerprint(skin.id, wear, float, stattrak);
-        saveResult(result, metaFromResult(result, fp, wear, float, stattrak));
-        lastProgress.stored = countTradeups();
+        saveTradeUpResult(result, metaFromResult(result, fp, wear, float, stattrak));
+        lastProgress.stored = countScannerTradeups();
       }
     }
 
@@ -267,7 +220,7 @@ async function runOneCycle(): Promise<void> {
 
       for (const parts of enumeratePairMixes(reps, contractSize)) {
         await saveMixedParts(parts, wear, float, stattrak, workerOptions.priceSources);
-        lastProgress.stored = countTradeups();
+        lastProgress.stored = countScannerTradeups();
         bump();
         if (done % 12 === 11) await new Promise((r) => setTimeout(r, 80));
       }
@@ -275,7 +228,7 @@ async function runOneCycle(): Promise<void> {
       const decuple = buildDecupleMix(reps, contractSize);
       if (decuple) {
         await saveMixedParts(decuple, wear, float, stattrak, workerOptions.priceSources);
-        lastProgress.stored = countTradeups();
+        lastProgress.stored = countScannerTradeups();
         bump();
       }
     }

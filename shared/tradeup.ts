@@ -13,6 +13,7 @@ import {
   getContractSize,
   isGoldContract,
 } from "./contract.js";
+import { priceLookupKey } from "./pricing.js";
 
 export { COVERT_RARITY_ID, GOLD_CONTRACT_SIZE, STANDARD_CONTRACT_SIZE, getContractSize, isGoldContract };
 
@@ -181,7 +182,7 @@ function calculateGoldTradeUp(
 
     const wear = floatToWear(inp.float, skin.min_float, skin.max_float);
     const hash = buildMarketHashName(skin.name, inp.wear, inp.stattrak ?? false);
-    const price = prices.get(hash) ?? null;
+    const price = prices.get(priceLookupKey(hash, inp.float)) ?? prices.get(hash) ?? null;
     inputCost += price ?? 0;
 
     inputDetails.push({
@@ -230,7 +231,10 @@ function calculateGoldTradeUp(
       const outNormalized = normalizeFloat(predictedFloat, outSkin.min_float, outSkin.max_float);
       const outStattrak = stattrak && !outSkin.isGlove;
       const marketHashName = buildMarketHashName(outSkin.name, predictedWear, outStattrak);
-      const price = prices.get(marketHashName) ?? null;
+      const price =
+        prices.get(priceLookupKey(marketHashName, predictedFloat)) ??
+        prices.get(marketHashName) ??
+        null;
 
       outcomes.push({
         skinId: outSkin.skinId,
@@ -318,7 +322,7 @@ function calculateStandardTradeUp(
 
     const wear = floatToWear(inp.float, skin.min_float, skin.max_float);
     const hash = buildMarketHashName(skin.name, inp.wear, inp.stattrak ?? false);
-    const price = prices.get(hash) ?? null;
+    const price = prices.get(priceLookupKey(hash, inp.float)) ?? prices.get(hash) ?? null;
     inputCost += price ?? 0;
 
     inputDetails.push({
@@ -370,7 +374,10 @@ function calculateStandardTradeUp(
       const predictedWear = floatToWear(predictedFloat, minF, maxF);
       const outNormalized = normalizeFloat(predictedFloat, minF, maxF);
       const marketHashName = buildMarketHashName(outSkin.name, predictedWear, stattrak);
-      const price = prices.get(marketHashName) ?? null;
+      const price =
+        prices.get(priceLookupKey(marketHashName, predictedFloat)) ??
+        prices.get(marketHashName) ??
+        null;
 
       outcomes.push({
         skinId: outSkin.id,

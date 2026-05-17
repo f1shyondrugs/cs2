@@ -5,6 +5,12 @@ data/*.json
 data/tradeups.db
 data/tradeups.db-wal
 data/tradeups.db-shm
+data/scanner.db
+data/scanner.db-wal
+data/scanner.db-shm
+data/saved.db
+data/saved.db-wal
+data/saved.db-shm
 .env
 .DS_Store
 *.log

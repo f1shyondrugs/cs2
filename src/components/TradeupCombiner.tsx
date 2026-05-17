@@ -3,6 +3,7 @@ import type { TradeUpResult } from "../../shared/types";
 import {
   listStoredTradeups,
   loadStoredTradeup,
+  deleteSavedTradeup,
   RARITIES,
   getRarityStyle,
   rarityIdFromDisplayName,
@@ -16,8 +17,9 @@ import {
   saveCombinerFilters,
   type CombinerFilterPrefs,
 } from "../utils/combinerSettings";
-import { isOnWatchlist, loadWatchlist, toggleWatchlistId } from "../utils/watchlist";
 import { CombinerTableSkeleton } from "./Skeleton";
+
+export type CombinerListTab = "scanner" | "saved";
 
 interface TradeupCombinerProps {
   combinerStatus: {
@@ -29,6 +31,8 @@ interface TradeupCombinerProps {
     pricingMode?: string;
     phase?: "uniform" | "mixed";
   };
+  listTab: CombinerListTab;
+  onListTabChange: (tab: CombinerListTab) => void;
   onLoad: (slots: SlotState[], result: TradeUpResult) => void;
   onLoadStart?: () => void;
 }
@@ -40,6 +44,8 @@ function parseNum(s: string): number | undefined {
 }
 
 const PAGE_SIZE = 100;
+const FILTER_DEBOUNCE_MS = 350;
+const POLL_MS = 20_000;
 
 function toListParams(prefs: CombinerFilterPrefs) {
   return {
@@ -55,9 +61,14 @@ function toListParams(prefs: CombinerFilterPrefs) {
   };
 }
 
-export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: TradeupCombinerProps) {
+export function TradeupCombiner({
+  combinerStatus,
+  listTab,
+  onListTabChange,
+  onLoad,
+  onLoadStart,
+}: TradeupCombinerProps) {
   const [prefs, setPrefs] = useState<CombinerFilterPrefs>(() => loadCombinerFilters());
-  const [watchlistIds, setWatchlistIds] = useState<number[]>(() => loadWatchlist());
   const [q, setQ] = useState("");
   const [rows, setRows] = useState<StoredTradeupSummary[]>([]);
   const [total, setTotal] = useState<number | null>(null);
@@ -66,11 +77,12 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadingId, setLoadingId] = useState<number | null>(null);
+  const [removingId, setRemovingId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const loadMoreRef = useRef<HTMLDivElement>(null);
   const rowsLengthRef = useRef(0);
-  rowsLengthRef.current = rows.length;
+  const fetchGenRef = useRef(0);
 
   const updatePrefs = (patch: Partial<CombinerFilterPrefs>) => {
     setPrefs((p) => {
@@ -80,50 +92,57 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
     });
   };
 
+  const setListTab = (tab: CombinerListTab) => {
+    onListTabChange(tab);
+    updatePrefs({ listTab: tab });
+    setRows([]);
+    setHasMore(false);
+    setTotal(null);
+    fetchGenRef.current += 1;
+  };
+
   const listQuery = useCallback(() => {
-    const base = {
+    return {
       ...toListParams(prefs),
       q: q.trim() || undefined,
+      source: listTab,
     };
-    if (prefs.watchlistOnly) {
-      return { ...base, ids: watchlistIds };
-    }
-    return base;
-  }, [prefs, q, watchlistIds]);
+  }, [prefs, q, listTab]);
 
   const refresh = useCallback(
     async (opts?: { skeleton?: boolean }) => {
-      const showSkeleton = opts?.skeleton !== false;
+      const gen = ++fetchGenRef.current;
+      const showSkeleton = opts?.skeleton === true;
+
       if (showSkeleton) setRefreshing(true);
       try {
-        if (prefs.watchlistOnly && watchlistIds.length === 0) {
-          setRows([]);
-          setTotal(0);
-          setHasMore(false);
-          setError(null);
-          return;
-        }
         const data = await listStoredTradeups({
           ...listQuery(),
           offset: 0,
-          includeTotal: true,
+          includeTotal: false,
         });
+
+        if (gen !== fetchGenRef.current) return;
+
         setRows(data.rows);
-        if (data.total != null) setTotal(data.total);
+        setTotal(data.total);
         setHasMore(data.hasMore);
         setError(null);
       } catch (e) {
+        if (gen !== fetchGenRef.current) return;
         setError(e instanceof Error ? e.message : "Failed to load list");
       } finally {
+        if (gen !== fetchGenRef.current) return;
         setInitialLoading(false);
         if (showSkeleton) setRefreshing(false);
       }
     },
-    [listQuery, prefs.watchlistOnly, watchlistIds.length]
+    [listQuery]
   );
 
   const loadMore = useCallback(async () => {
     if (loadingMore || refreshing || !hasMore) return;
+    const gen = fetchGenRef.current;
     setLoadingMore(true);
     try {
       const data = await listStoredTradeups({
@@ -131,6 +150,7 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
         offset: rowsLengthRef.current,
         includeTotal: false,
       });
+      if (gen !== fetchGenRef.current) return;
       setRows((prev) => {
         const seen = new Set(prev.map((r) => r.id));
         const next = [...prev];
@@ -149,19 +169,33 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
     }
   }, [hasMore, listQuery, loadingMore, refreshing]);
 
-  useEffect(() => {
-    const t = setTimeout(() => refresh({ skeleton: true }), 80);
-    return () => clearTimeout(t);
-  }, [refresh]);
+  rowsLengthRef.current = rows.length;
 
   useEffect(() => {
+    const skeleton = rowsLengthRef.current === 0;
+    const t = setTimeout(() => void refresh({ skeleton }), FILTER_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [
+    prefs.sort,
+    prefs.minProfit,
+    prefs.minWinChance,
+    prefs.maxSpend,
+    prefs.minRoi,
+    prefs.rarity,
+    q,
+    listTab,
+    refresh,
+  ]);
+
+  useEffect(() => {
+    if (listTab !== "scanner") return;
     const id = setInterval(() => {
       if (rowsLengthRef.current <= PAGE_SIZE) {
         void refresh({ skeleton: false });
       }
-    }, 15000);
+    }, POLL_MS);
     return () => clearInterval(id);
-  }, [refresh]);
+  }, [listTab, refresh]);
 
   useEffect(() => {
     const root = scrollRef.current;
@@ -178,27 +212,27 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
     return () => observer.disconnect();
   }, [hasMore, loadMore, rows.length]);
 
-  const handleToggleWatchlist = (id: number) => {
-    const next = toggleWatchlistId(id);
-    setWatchlistIds(next);
-    if (prefs.watchlistOnly) {
-      void refresh({ skeleton: false });
-    }
-  };
-
-  const setListScope = (watchlistOnly: boolean) => {
-    updatePrefs({ watchlistOnly });
-  };
-
   const handleLoad = (id: number) => {
     setLoadingId(id);
     setError(null);
     onLoadStart?.();
 
-    void loadStoredTradeup(id)
+    void loadStoredTradeup(id, listTab)
       .then(({ slots, result }) => onLoad(slots, result))
       .catch((e) => setError(e instanceof Error ? e.message : "Load failed"))
       .finally(() => setLoadingId(null));
+  };
+
+  const handleUnsave = (id: number) => {
+    setRemovingId(id);
+    setError(null);
+    void deleteSavedTradeup(id)
+      .then(() => {
+        setRows((prev) => prev.filter((r) => r.id !== id));
+        setTotal((t) => (t != null && t > 0 ? t - 1 : t));
+      })
+      .catch((e) => setError(e instanceof Error ? e.message : "Failed to remove"))
+      .finally(() => setRemovingId(null));
   };
 
   const sortLabel =
@@ -216,41 +250,50 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
       ? Math.round((combinerStatus.done / combinerStatus.total) * 100)
       : 0;
 
+  const emptyMessage =
+    listTab === "saved"
+      ? "Nothing saved yet. Run a contract in the Calculator and click Save to list."
+      : "No matches for these filters yet. The background combiner may still be scanning — try widening filters or wait for the current cycle.";
+
   return (
     <div className="combiner-panel panel">
       <h2>Combiner</h2>
+
+      <div className="combiner-list-tabs" role="tablist" aria-label="Combiner lists">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={listTab === "scanner"}
+          className={`combiner-tab-btn${listTab === "scanner" ? " active" : ""}`}
+          onClick={() => setListTab("scanner")}
+        >
+          Discoveries
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={listTab === "saved"}
+          className={`combiner-tab-btn${listTab === "saved" ? " active" : ""}`}
+          onClick={() => setListTab("saved")}
+        >
+          Saved
+        </button>
+      </div>
+
       <p className="combiner-intro">
-        The server scans uniform and mixed collection contracts in the background. Prices use
-        CSFloat only (thousands of scans would hit Steam rate limits). Use the Calculator tab
-        for full Steam + CSFloat comparison on your contract. Star contracts to build a watchlist,
-        then switch Show → Watchlist to track only those.
+        {listTab === "saved"
+          ? "Upgrades you saved from the Calculator. Load any row back into the calculator to tweak or re-price."
+          : "Profitable contracts found by the background scanner (CSFloat pricing). Save your own builds from the Calculator tab."}
       </p>
 
-      <p className="combiner-progress">
-        Background: cycle {combinerStatus.cycle} · {combinerStatus.done} / {combinerStatus.total}{" "}
-        skins ({pct}%) · {combinerStatus.stored} total stored
-      </p>
+      {listTab === "scanner" && (
+        <p className="combiner-progress">
+          Background scan: cycle {combinerStatus.cycle} · {combinerStatus.done} /{" "}
+          {combinerStatus.total} tasks ({pct}%) · {combinerStatus.stored} stored
+        </p>
+      )}
 
       <div className="combiner-filters">
-        <div className="combiner-list-scope">
-          <span className="combiner-list-scope-label">Show</span>
-          <div className="combiner-list-scope-toggle" role="group" aria-label="List scope">
-            <button
-              type="button"
-              className={`combiner-scope-btn${!prefs.watchlistOnly ? " active" : ""}`}
-              onClick={() => setListScope(false)}
-            >
-              All contracts
-            </button>
-            <button
-              type="button"
-              className={`combiner-scope-btn${prefs.watchlistOnly ? " active" : ""}`}
-              onClick={() => setListScope(true)}
-            >
-              Watchlist ({watchlistIds.length})
-            </button>
-          </div>
-        </div>
         <div className="combiner-filter-row">
           <label>
             Max spend (€)
@@ -338,17 +381,16 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
       <p className="combiner-meta">
         Showing {refreshing && !rows.length ? "…" : rows.length}
         {total != null ? ` of ${total}` : hasMore ? "+" : ""} matching
-        {total != null && total < combinerStatus.stored
+        {listTab === "scanner" && total != null && total < combinerStatus.stored
           ? ` (${combinerStatus.stored} total stored)`
           : ""}{" "}
-        {prefs.watchlistOnly ? " · watchlist" : ""}
-        · sorted by {sortLabel}
+        · {listTab === "saved" ? "saved from calculator" : "scanner"} · sorted by {sortLabel}
         {hasMore ? " · scroll for more" : ""}
         {refreshing ? <span className="list-refreshing"> · updating…</span> : null}
         {loadingMore ? <span className="list-refreshing"> · loading more…</span> : null}
       </p>
 
-      {initialLoading || refreshing ? (
+      {initialLoading || (refreshing && rows.length === 0) ? (
         <div className="finder-table-wrap">
           <table className="finder-table">
             <thead>
@@ -368,26 +410,7 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
           </table>
         </div>
       ) : !rows.length ? (
-        <div className="empty-state">
-          {prefs.watchlistOnly ? (
-            watchlistIds.length === 0 ? (
-              <>
-                Your watchlist is empty. Star contracts in the list to save them here, then switch
-                to Watchlist.
-              </>
-            ) : (
-              <>
-                No watchlist items match these filters. Try widening filters or remove some from
-                your watchlist.
-              </>
-            )
-          ) : (
-            <>
-              No matches for these filters yet. The combiner may still be filling the database —
-              try widening filters or wait for the current cycle.
-            </>
-          )}
-        </div>
+        <div className="empty-state">{emptyMessage}</div>
       ) : (
         <div className="finder-table-wrap" ref={scrollRef}>
           <table className="finder-table">
@@ -404,7 +427,6 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
             </thead>
             <tbody>
               {rows.map((r) => {
-                const watched = isOnWatchlist(r.id, watchlistIds);
                 const inputRarityId = rarityIdFromDisplayName(r.inputRarity, r.contractType);
                 const outputRarityId = rarityIdFromDisplayName(r.outputRarity, r.contractType);
                 const inputRs = getRarityStyle(inputRarityId);
@@ -446,39 +468,41 @@ export function TradeupCombiner({ combinerStatus, onLoad, onLoadStart }: Tradeup
                         </div>
                       </div>
                     </td>
-                  <td>{formatPrice(r.inputCost)}</td>
-                  <td>{formatPrice(r.expectedValue)}</td>
-                  <td className={(r.profitChancePercent ?? 0) >= 50 ? "positive" : ""}>
-                    {r.profitChancePercent.toFixed(1)}%
-                  </td>
-                  <td className={(r.profit ?? 0) >= 0 ? "positive" : "negative"}>
-                    {(r.profit ?? 0) >= 0 ? "+" : ""}
-                    {formatPrice(r.profit)}
-                  </td>
-                  <td className={(r.roi ?? 0) >= 0 ? "positive" : "negative"}>
-                    {r.roi != null ? `${r.roi >= 0 ? "+" : ""}${r.roi.toFixed(1)}%` : "—"}
-                  </td>
-                  <td className="finder-actions-cell">
-                    <div className="finder-actions-inner">
-                      <button
-                        type="button"
-                        className={`btn-watchlist${watched ? " on" : ""}`}
-                        onClick={() => handleToggleWatchlist(r.id)}
-                        title={watched ? "Remove from watchlist" : "Add to watchlist"}
-                        aria-label={watched ? "Remove from watchlist" : "Add to watchlist"}
-                      >
-                        {watched ? "★" : "☆"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => handleLoad(r.id)}
-                        disabled={loadingId !== null}
-                      >
-                        {loadingId === r.id ? "…" : "Load"}
-                      </button>
-                    </div>
-                  </td>
+                    <td>{formatPrice(r.inputCost)}</td>
+                    <td>{formatPrice(r.expectedValue)}</td>
+                    <td className={(r.profitChancePercent ?? 0) >= 50 ? "positive" : ""}>
+                      {r.profitChancePercent.toFixed(1)}%
+                    </td>
+                    <td className={(r.profit ?? 0) >= 0 ? "positive" : "negative"}>
+                      {(r.profit ?? 0) >= 0 ? "+" : ""}
+                      {formatPrice(r.profit)}
+                    </td>
+                    <td className={(r.roi ?? 0) >= 0 ? "positive" : "negative"}>
+                      {r.roi != null ? `${r.roi >= 0 ? "+" : ""}${r.roi.toFixed(1)}%` : "—"}
+                    </td>
+                    <td className="finder-actions-cell">
+                      <div className="finder-actions-inner">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => handleLoad(r.id)}
+                          disabled={loadingId !== null || removingId !== null}
+                        >
+                          {loadingId === r.id ? "…" : "Load"}
+                        </button>
+                        {listTab === "saved" && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-unsave"
+                            onClick={() => handleUnsave(r.id)}
+                            disabled={loadingId !== null || removingId !== null}
+                            title="Remove from saved list"
+                          >
+                            {removingId === r.id ? "…" : "Unsave"}
+                          </button>
+                        )}
+                      </div>
+                    </td>
                   </tr>
                 );
               })}

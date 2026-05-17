@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { PriceSourceId } from "../../shared/pricing";
+import type { FloatPriceInfo, PriceSourceId } from "../../shared/pricing";
 import { formatPrice } from "../../shared/currency";
 import { PriceSourceIcon } from "./PriceSourceIcon";
 import { sourceLabel } from "../utils/priceSettings";
@@ -21,6 +21,7 @@ interface PriceWithSourceProps {
   pickMode?: PricePickMode;
   iconSize?: number;
   className?: string;
+  floatPrice?: FloatPriceInfo;
 }
 
 function clampTooltipPosition(
@@ -59,6 +60,7 @@ export function PriceWithSource({
   pickMode = "lowest",
   iconSize = 16,
   className = "",
+  floatPrice,
 }: PriceWithSourceProps) {
   const anchorRef = useRef<HTMLSpanElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
@@ -127,10 +129,12 @@ export function PriceWithSource({
   }, [tooltipOpen, updatePosition, enabledSources, bySource, price]);
 
   const highlightSource = source;
-  const tooltipTitle =
-    pickMode === "lowest"
-      ? "Lowest per market · contract uses cheapest market"
-      : "Lowest per market · outcomes use highest market";
+  const showFloatWarn = floatPrice?.kind === "fallback";
+  const tooltipTitle = floatPrice
+    ? floatPrice.note
+    : pickMode === "lowest"
+      ? "Lowest price per marketplace (CSFloat uses min_float / max_float for your wear)"
+      : "Highest price per marketplace (CSFloat filtered to outcome wear float)";
 
   return (
     <>
@@ -147,6 +151,11 @@ export function PriceWithSource({
         }}
       >
         <span className="price-with-source-value">{formatPrice(price)}</span>
+        {showFloatWarn && (
+          <span className="price-float-warn" title={floatPrice?.note} aria-label={floatPrice?.note}>
+            !
+          </span>
+        )}
         {source && price != null && (
           <PriceSourceIcon
             source={source}

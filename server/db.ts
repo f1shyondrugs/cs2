@@ -1,25 +1,67 @@
 import Database from "better-sqlite3";
+import { existsSync, mkdirSync } from "fs";
+import path from "path";
 import { RARITY_STYLES } from "../shared/rarities.js";
 import { hasCompleteTradeUpPricing } from "../shared/tradeup-pricing.js";
 import type { TradeUpResult } from "../shared/types.js";
-import path from "path";
-import { mkdirSync } from "fs";
 
-const DB_PATH = path.join(process.cwd(), "data", "tradeups.db");
+export type TradeupStore = "scanner" | "saved";
 
-let db: Database.Database | null = null;
+const DATA_DIR = path.join(process.cwd(), "data");
+const SCANNER_DB_PATH = path.join(DATA_DIR, "scanner.db");
+const SAVED_DB_PATH = path.join(DATA_DIR, "saved.db");
+const LEGACY_DB_PATH = path.join(DATA_DIR, "tradeups.db");
 
-export function getDb(): Database.Database {
-  if (!db) {
-    mkdirSync(path.dirname(DB_PATH), { recursive: true });
-    db = new Database(DB_PATH);
-    db.pragma("journal_mode = WAL");
-    migrate(db);
+/** Max background-scanner rows kept in scanner.db (saved.db is never pruned). */
+export const MAX_SCANNER_TRADEUPS = Math.max(
+  500,
+  Number(process.env.COMBINER_MAX_SCANNER_TRADEUPS) || 8_000
+);
+
+const dbs: Partial<Record<TradeupStore, Database.Database>> = {};
+
+let legacyMigrated = false;
+
+export function initDatabases(): void {
+  getScannerDb();
+  getSavedDb();
+  if (!legacyMigrated) {
+    migrateLegacyTradeupsDb();
+    legacyMigrated = true;
   }
-  return db;
 }
 
-function migrate(database: Database.Database) {
+function openDb(store: TradeupStore): Database.Database {
+  const cached = dbs[store];
+  if (cached) return cached;
+
+  mkdirSync(DATA_DIR, { recursive: true });
+  const dbPath = store === "saved" ? SAVED_DB_PATH : SCANNER_DB_PATH;
+  const database = new Database(dbPath);
+  database.pragma("journal_mode = WAL");
+  migrate(database, store);
+  dbs[store] = database;
+  return database;
+}
+
+export function getScannerDb(): Database.Database {
+  return openDb("scanner");
+}
+
+export function getSavedDb(): Database.Database {
+  return openDb("saved");
+}
+
+/** @deprecated Use getScannerDb / getSavedDb */
+export function getDb(): Database.Database {
+  return getScannerDb();
+}
+
+function dbForStore(store: TradeupStore): Database.Database {
+  return store === "saved" ? getSavedDb() : getScannerDb();
+}
+
+function migrate(database: Database.Database, store: TradeupStore) {
   database.exec(`
     CREATE TABLE IF NOT EXISTS scan_jobs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,17 +119,60 @@ function migrate(database: Database.Database) {
     );
   `);
 
-  const purged = database
-    .prepare(`SELECT value FROM app_meta WHERE key = 'purged_incomplete_v2'`)
-    .get() as { value: string } | undefined;
-  if (!purged) {
-    purgeIncompleteTradeups(database);
-    database
-      .prepare(`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('purged_incomplete_v2', '1')`)
-      .run();
+  if (store === "scanner") {
+    const purged = database
+      .prepare(`SELECT value FROM app_meta WHERE key = 'purged_incomplete_v2'`)
+      .get() as { value: string } | undefined;
+    if (!purged) {
+      purgeIncompleteTradeups(database);
+      database
+        .prepare(`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('purged_incomplete_v2', '1')`)
+        .run();
+    }
+    const pruned = pruneScannerTradeups(database, MAX_SCANNER_TRADEUPS);
+    if (pruned > 2_000) {
+      try {
+        database.exec("VACUUM");
+      } catch {
+        /* disk may be tight */
+      }
+    }
   }
 
   database.exec(`ANALYZE tradeups`);
+}
+
+function migrateLegacyTradeupsDb() {
+  const flag = databaseMeta(getSavedDb(), "legacy_split_v1");
+  if (flag || !existsSync(LEGACY_DB_PATH)) return;
+
+  const legacy = new Database(LEGACY_DB_PATH, { readonly: true });
+  try {
+    const rows = legacy.prepare(`SELECT * FROM tradeups`).all() as TradeupRow[];
+    for (const row of rows) {
+      const payload = rowToUpsert(row);
+      if (row.fingerprint.startsWith("calc|")) {
+        upsertTradeupInner("saved", payload);
+      } else {
+        upsertTradeupInner("scanner", payload);
+      }
+    }
+    setDatabaseMeta(getSavedDb(), "legacy_split_v1", "1");
+    setDatabaseMeta(getScannerDb(), "legacy_split_v1", "1");
+    console.log(`Migrated ${rows.length} trade-ups from tradeups.db → scanner.db + saved.db`);
+  } finally {
+    legacy.close();
+  }
+}
+
+function databaseMeta(db: Database.Database, key: string): string | undefined {
+  return (db.prepare(`SELECT value FROM app_meta WHERE key = ?`).get(key) as
+    | { value: string }
+    | undefined)?.value;
+}
+
+function setDatabaseMeta(db: Database.Database, key: string, value: string) {
+  db.prepare(`INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)`).run(key, value);
 }
 
 const TRADEUP_LIST_COLUMNS = `
@@ -149,8 +234,30 @@ export interface TradeupRow {
   scanned_at: string;
 }
 
+function rowToUpsert(row: TradeupRow): Omit<TradeupRow, "id" | "scanned_at"> {
+  return {
+    job_id: row.job_id,
+    fingerprint: row.fingerprint,
+    contract_type: row.contract_type,
+    input_rarity: row.input_rarity,
+    output_rarity: row.output_rarity,
+    skin_name: row.skin_name,
+    collection_name: row.collection_name,
+    stattrak: row.stattrak,
+    input_wear: row.input_wear,
+    input_float: row.input_float,
+    avg_normalized: row.avg_normalized,
+    input_cost: row.input_cost,
+    expected_value: row.expected_value,
+    profit: row.profit,
+    roi: row.roi,
+    profit_chance: row.profit_chance,
+    result_json: row.result_json,
+  };
+}
+
 export function createScanJob(optionsJson: string, total: number): number {
-  const d = getDb();
+  const d = getScannerDb();
   const r = d
     .prepare(
       `INSERT INTO scan_jobs (status, options_json, total) VALUES ('running', ?, ?)`
@@ -177,17 +284,51 @@ export function updateScanJob(
   }
   if (!fields.length) return;
   vals.push(id);
-  getDb().prepare(`UPDATE scan_jobs SET ${fields.join(", ")} WHERE id = ?`).run(...vals);
+  getScannerDb().prepare(`UPDATE scan_jobs SET ${fields.join(", ")} WHERE id = ?`).run(...vals);
 }
 
 export function getScanJob(id: number): ScanJobRow | undefined {
-  return getDb().prepare(`SELECT * FROM scan_jobs WHERE id = ?`).get(id) as
+  return getScannerDb().prepare(`SELECT * FROM scan_jobs WHERE id = ?`).get(id) as
     | ScanJobRow
     | undefined;
 }
 
-export function upsertTradeup(row: Omit<TradeupRow, "id" | "scanned_at">): number {
-  const d = getDb();
+export function pruneScannerTradeups(
+  database: Database.Database = getScannerDb(),
+  maxRows = MAX_SCANNER_TRADEUPS
+): number {
+  const { c: count } = database
+    .prepare(
+      `SELECT COUNT(*) as c FROM tradeups WHERE input_cost > 0 AND expected_value > 0`
+    )
+    .get() as { c: number };
+  const excess = count - maxRows;
+  if (excess <= 0) return 0;
+
+  const r = database
+    .prepare(
+      `DELETE FROM tradeups WHERE id IN (
+        SELECT id FROM (
+          SELECT id FROM tradeups
+          WHERE input_cost > 0 AND expected_value > 0
+          ORDER BY profit ASC, roi ASC, profit_chance ASC, id ASC
+          LIMIT ?
+        )
+      )`
+    )
+    .run(excess);
+  return r.changes;
+}
+
+export function vacuumScannerDb(): void {
+  getScannerDb().exec("VACUUM");
+}
+
+function upsertTradeupInner(
+  store: TradeupStore,
+  row: Omit<TradeupRow, "id" | "scanned_at">
+): number {
+  const d = dbForStore(store);
   const existing = d
     .prepare(`SELECT id FROM tradeups WHERE fingerprint = ?`)
     .get(row.fingerprint) as { id: number } | undefined;
@@ -252,6 +393,42 @@ export function upsertTradeup(row: Omit<TradeupRow, "id" | "scanned_at">): numbe
   return Number(r.lastInsertRowid);
 }
 
+function upsertWithRecovery(store: TradeupStore, row: Omit<TradeupRow, "id" | "scanned_at">): number {
+  try {
+    return upsertTradeupInner(store, row);
+  } catch (e) {
+    const err = e as { code?: string };
+    if (store === "scanner" && err.code === "SQLITE_FULL") {
+      const deleted = pruneScannerTradeups(getScannerDb(), Math.floor(MAX_SCANNER_TRADEUPS * 0.6));
+      if (deleted > 0) {
+        try {
+          vacuumScannerDb();
+        } catch {
+          /* best effort */
+        }
+      }
+      return upsertTradeupInner(store, row);
+    }
+    throw e;
+  }
+}
+
+export function upsertScannerTradeup(row: Omit<TradeupRow, "id" | "scanned_at">): number {
+  const id = upsertWithRecovery("scanner", row);
+  pruneScannerTradeups();
+  return id;
+}
+
+export function upsertSavedTradeup(row: Omit<TradeupRow, "id" | "scanned_at">): number {
+  return upsertWithRecovery("saved", row);
+}
+
+/** @deprecated Use upsertScannerTradeup or upsertSavedTradeup */
+export function upsertTradeup(row: Omit<TradeupRow, "id" | "scanned_at">): number {
+  if (row.fingerprint.startsWith("calc|")) return upsertSavedTradeup(row);
+  return upsertScannerTradeup(row);
+}
+
 export interface TradeupListQuery {
   sort?: "profit" | "roi" | "profit_chance";
   minProfit?: number;
@@ -262,10 +439,8 @@ export interface TradeupListQuery {
   q?: string;
   limit?: number;
   offset?: number;
-  /** When false, skips COUNT(*) (much faster for pagination). */
   includeTotal?: boolean;
-  /** Restrict to these trade-up row ids (watchlist). */
-  ids?: number[];
+  source: TradeupStore;
 }
 
 export type TradeupListRow = Omit<TradeupRow, "result_json">;
@@ -277,6 +452,7 @@ export function listTradeups(query: TradeupListQuery): {
   offset: number;
   hasMore: boolean;
 } {
+  const database = dbForStore(query.source);
   const sortCol =
     query.sort === "roi"
       ? "roi"
@@ -292,14 +468,7 @@ export function listTradeups(query: TradeupListQuery): {
   const limit = Math.min(Math.max(query.limit ?? 50, 1), 500);
   const offset = Math.max(query.offset ?? 0, 0);
 
-  if (query.ids && query.ids.length === 0) {
-    return { rows: [], total: 0, limit, offset, hasMore: false };
-  }
-
-  const where: string[] = [
-    "input_cost > 0",
-    "expected_value > 0",
-  ];
+  const where: string[] = ["input_cost > 0", "expected_value > 0"];
   const params: unknown[] = [];
 
   if (query.minProfit != null) {
@@ -330,15 +499,11 @@ export function listTradeups(query: TradeupListQuery): {
     const like = `%${query.q}%`;
     params.push(like, like);
   }
-  if (query.ids?.length) {
-    where.push(`id IN (${query.ids.map(() => "?").join(",")})`);
-    params.push(...query.ids);
-  }
 
   const whereSql = where.join(" AND ");
   const includeTotal = query.includeTotal !== false;
 
-  const rows = getDb()
+  const rows = database
     .prepare(
       `SELECT ${TRADEUP_LIST_COLUMNS} FROM tradeups WHERE ${whereSql} ORDER BY ${sortCol} DESC LIMIT ? OFFSET ?`
     )
@@ -346,38 +511,49 @@ export function listTradeups(query: TradeupListQuery): {
 
   let total: number | null = null;
   if (includeTotal) {
-    total = (
-      getDb()
-        .prepare(
-          `SELECT COUNT(*) as c FROM tradeups INDEXED BY ${listIndex} WHERE ${whereSql}`
-        )
-        .get(...params) as { c: number }
-    ).c;
+    const countSql = `SELECT COUNT(*) as c FROM tradeups INDEXED BY ${listIndex} WHERE ${whereSql}`;
+    total = (database.prepare(countSql).get(...params) as { c: number }).c;
   }
 
   const hasMore =
     total != null ? offset + rows.length < total : rows.length === limit;
 
-  return {
-    rows,
-    total,
-    limit,
-    offset,
-    hasMore,
-  };
+  return { rows, total, limit, offset, hasMore };
 }
 
-export function getTradeup(id: number): TradeupRow | undefined {
-  return getDb().prepare(`SELECT * FROM tradeups WHERE id = ?`).get(id) as
-    | TradeupRow
-    | undefined;
+export function getTradeup(id: number, store?: TradeupStore): TradeupRow | undefined {
+  if (store) {
+    return dbForStore(store).prepare(`SELECT * FROM tradeups WHERE id = ?`).get(id) as
+      | TradeupRow
+      | undefined;
+  }
+  return (
+    (getSavedDb().prepare(`SELECT * FROM tradeups WHERE id = ?`).get(id) as TradeupRow | undefined) ??
+    (getScannerDb().prepare(`SELECT * FROM tradeups WHERE id = ?`).get(id) as TradeupRow | undefined)
+  );
 }
 
-export function deleteTradeup(id: number): boolean {
-  const r = getDb().prepare(`DELETE FROM tradeups WHERE id = ?`).run(id);
+export function deleteTradeup(id: number, store: TradeupStore): boolean {
+  const r = dbForStore(store).prepare(`DELETE FROM tradeups WHERE id = ?`).run(id);
   return r.changes > 0;
 }
 
+export function countScannerTradeups(): number {
+  return (
+    getScannerDb()
+      .prepare(`SELECT COUNT(*) as c FROM tradeups`)
+      .get() as { c: number }
+  ).c;
+}
+
+export function countSavedTradeups(): number {
+  return (
+    getSavedDb()
+      .prepare(`SELECT COUNT(*) as c FROM tradeups`)
+      .get() as { c: number }
+  ).c;
+}
+
 export function countTradeups(): number {
-  return (getDb().prepare(`SELECT COUNT(*) as c FROM tradeups`).get() as { c: number }).c;
+  return countScannerTradeups() + countSavedTradeups();
 }
